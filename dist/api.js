@@ -1,5 +1,5 @@
 import { parseRevisionTag, projectRevision, updateTaskInputSchema } from "./revisions.js";
-import { createTaskInputSchema, getTaskInputSchema, makeOutput, projectResponse, } from "./contracts.js";
+import { createTaskInputSchema, getTaskInputSchema, listTasksInputSchema, makeOutput, projectListResponse, projectResponse, } from "./contracts.js";
 export const REQUEST_BYTE_LIMIT = 65_536;
 export const RESPONSE_BYTE_LIMIT = 262_144;
 export const DEADLINE_MS = 15_000;
@@ -8,6 +8,25 @@ const clockDefault = {
     setTimeout: (callback, ms) => setTimeout(callback, ms),
     clearTimeout: handle => clearTimeout(handle),
 };
+/** Resolved defaults are always sent so the cursor hash covers one canonical query. */
+function listQuery(input) {
+    const params = new URLSearchParams();
+    if (input.state !== undefined)
+        params.set("state", input.state);
+    if (input.dueFrom !== undefined)
+        params.set("dueFrom", input.dueFrom);
+    if (input.dueTo !== undefined)
+        params.set("dueTo", input.dueTo);
+    if (input.priority !== undefined)
+        params.set("priority", String(input.priority));
+    if (input.updatedSince !== undefined)
+        params.set("updatedSince", input.updatedSince);
+    params.set("includeArchived", String(input.includeArchived));
+    params.set("limit", String(input.limit));
+    if (input.cursor !== undefined)
+        params.set("cursor", input.cursor);
+    return params.toString();
+}
 /** Named rejection for one failed validation check; carries no wire data. */
 class ResponseFailure extends Error {
     code;
@@ -38,23 +57,36 @@ export function createApiClient(config, dependencies) {
     const request = dependencies.fetch;
     const clock = dependencies.clock ?? clockDefault;
     async function call(operation, raw, signal) {
+        const list = operation === "LIST";
         const post = operation === "POST" || operation === "PATCH";
         const extended = operation === "REVISION" || operation === "PATCH";
         const notSent = post ? { submission: "not_sent" } : {};
-        const parsed = (operation === "PATCH" ? updateTaskInputSchema : operation === "POST" ? createTaskInputSchema : getTaskInputSchema).safeParse(raw);
-        if (!parsed.success)
-            return makeOutput("invalid_input", notSent);
-        const input = parsed.data;
-        const patch = operation === "PATCH" ? updateTaskInputSchema.parse(input) : undefined;
-        const body = post ? JSON.stringify(patch ? patch.changes : input) : undefined;
+        let keyed;
+        let listing;
+        if (list) {
+            const parsed = listTasksInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input");
+            listing = parsed.data;
+        }
+        else {
+            const parsed = (operation === "PATCH" ? updateTaskInputSchema : operation === "POST" ? createTaskInputSchema : getTaskInputSchema).safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            keyed = parsed.data;
+        }
+        const patch = operation === "PATCH" ? updateTaskInputSchema.parse(keyed) : undefined;
+        const body = post ? JSON.stringify(patch ? patch.changes : keyed) : undefined;
         if (body !== undefined && new TextEncoder().encode(body).byteLength > REQUEST_BYTE_LIMIT) {
             return makeOutput("payload_too_large", notSent);
         }
         if (signal.aborted)
             return makeOutput("cancelled", notSent);
-        const url = new URL(operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
-        if (operation !== "POST")
-            url.search = new URLSearchParams({ source: input.source, externalId: input.externalId }).toString();
+        const url = new URL(list ? "/v1/integrations/tasks/list" : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
+        if (list)
+            url.search = listQuery(listing);
+        else if (operation !== "POST")
+            url.search = new URLSearchParams({ source: keyed.source, externalId: keyed.externalId }).toString();
         const controller = new AbortController();
         let timedOut = false;
         let response;
@@ -88,7 +120,7 @@ export function createApiClient(config, dependencies) {
                 await interrupted;
             sent = true;
             const pending = request(url, {
-                method: operation === "REVISION" ? "GET" : operation, redirect: "error", credentials: "omit", signal: controller.signal,
+                method: operation === "REVISION" || list ? "GET" : operation, redirect: "error", credentials: "omit", signal: controller.signal,
                 headers: { Accept: "application/json", Authorization: `Bearer ${token}`,
                     ...(identityEncoding ? { "Accept-Encoding": "identity" } : {}),
                     ...(post ? { "Content-Type": "application/json" } : {}), ...(patch ? { "If-Match": patch.expectedRevision } : {}) },
@@ -148,9 +180,11 @@ export function createApiClient(config, dependencies) {
             catch {
                 rejectResponse("bad_json");
             }
+            if (list)
+                return settle(projectListResponse(response.status, wire, listing.limit, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
             if (extended && [200, 410, 412, 428].includes(response.status))
-                return settle(projectRevision(response.status, wire, input, operation === "PATCH", response.headers.get("etag"), report));
-            const output = projectResponse(post ? "POST" : "GET", response.status, wire, input, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report);
+                return settle(projectRevision(response.status, wire, keyed, operation === "PATCH", response.headers.get("etag"), report));
+            const output = projectResponse(post ? "POST" : "GET", response.status, wire, keyed, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report);
             if (operation === "GET" && output.outcome === "current" && response.headers.has("etag")) {
                 // The body carries no revision on a full read, so the tag is the value.
                 // A weak tag from a compressing edge keeps the same opaque revision.
@@ -194,6 +228,7 @@ export function createApiClient(config, dependencies) {
     return {
         createTask: (input, signal) => call("POST", input, signal),
         getTask: (input, signal) => call("GET", input, signal),
+        listTasks: (input, signal) => call("LIST", input, signal),
         getTaskRevision: (input, signal) => call("REVISION", input, signal),
         updateTask: (input, signal) => call("PATCH", input, signal),
     };

@@ -30,6 +30,7 @@ const source = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/)
 const externalId = z.string().refine(validExternalId)
     .describe("Stable case-sensitive external identity, 1..200 UTF-16 units; no controls, invalid surrogates or edge whitespace. Preserved unchanged.");
 const date = z.string().refine(validDate);
+const taskState = z.enum(["aberta", "concluida", "cancelada", "pausada", "bloqueada"]);
 const identity = { source, externalId };
 export const getTaskInputSchema = z.strictObject(identity);
 export const createTaskInputSchema = z.strictObject({
@@ -50,28 +51,67 @@ const timestamp = z.string().refine(value => {
 const task = z.object({
     title: z.string(), details: z.string().nullable(),
     startDate: date.nullable(), dueDate: date.nullable(),
-    state: z.enum(["aberta", "concluida", "cancelada", "pausada", "bloqueada"]),
+    state: taskState,
     priority: z.boolean(), completedAt: timestamp.nullable(), archivedAt: timestamp.nullable(),
 });
+const taskIdValue = z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/)
+    .refine(v => v !== "00000000-0000-0000-0000-000000000000");
 const taskIdentity = {
     ...identity,
     // JSON Schema has no RegExp flags. Spell out both cases so tools/list and
     // runtime accept the same UUIDs (SDK clients validate the advertised pattern).
-    taskId: z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/)
-        .refine(v => v !== "00000000-0000-0000-0000-000000000000"),
+    taskId: taskIdValue,
 };
 // A full read may carry the revision of that exact snapshot. Old API deployments omit it.
-const revision = z.string().regex(/^"task-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/);
+// Same strong validator used by conditional reads/writes: opaque shape plus int64 counter.
+export const revisionSchema = z.string()
+    .regex(/^"task-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/)
+    // Recheck before BigInt: Zod runs refinements even when the regex failed, and
+    // a malformed long value must be a validation error, not a thrown exception.
+    .refine(value => !/^"task-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/.test(value)
+    || BigInt(value.slice(42, -1)) <= 9223372036854775807n);
 export const taskViewSchema = z.discriminatedUnion("availability", [
     z.object({ ...taskIdentity, availability: z.literal("available"), task }),
     z.object({ ...taskIdentity, availability: z.literal("deleted"), task: z.never().optional() }),
 ]);
+// C3 list page. The API owns ordering, cursor contents and the snapshot; the
+// adapter only enforces the closed query and summary shapes it sends/receives.
+const cursorValue = z.string().max(2048).regex(/^[A-Za-z0-9_-]+$/);
+export const listTasksInputSchema = z.strictObject({
+    state: taskState.optional().describe("Optional exact state; absent does not filter. For open tasks send aberta."),
+    dueFrom: date.optional().describe("Optional inclusive due date, real YYYY-MM-DD."),
+    dueTo: date.optional().describe("Optional inclusive due date, real YYYY-MM-DD; the API rejects a reversed range."),
+    priority: z.boolean().optional().describe("Optional exact boolean; absent does not filter."),
+    updatedSince: timestamp.optional().describe("Optional ISO-8601 instant with explicit offset; inclusive in UTC."),
+    includeArchived: z.boolean().default(false).describe("Default false: archived tasks are excluded unless true."),
+    limit: z.number().int().min(1).max(64).default(25).describe("Page size 1..64; default 25. Never a global total."),
+    cursor: cursorValue.optional()
+        .describe("Opaque API continuation, base64url without padding, at most 2048 chars. Do not parse, edit or derive it; it is not a URL, account or query."),
+});
+const taskSummarySchema = z.object({
+    taskId: taskIdValue, parentTaskId: taskIdValue.nullable(),
+    title: z.string(), startDate: date.nullable(), dueDate: date.nullable(),
+    state: taskState, priority: z.boolean(), completedAt: timestamp.nullable(), archivedAt: timestamp.nullable(),
+    revision: revisionSchema, updatedAt: timestamp, source: z.string().nullable(), externalId: z.string().nullable(),
+}).superRefine((value, ctx) => {
+    if ((value.source === null) !== (value.externalId === null)) {
+        ctx.addIssue({ code: "custom", message: "unpaired_link" });
+    }
+    // The strong revision names the exact task in its prefix; a page cannot mix them.
+    if (!value.revision.startsWith(`"task-v1-${value.taskId.replaceAll("-", "").toLowerCase()}-`)) {
+        ctx.addIssue({ code: "custom", message: "revision_identity_mismatch" });
+    }
+});
+export const listPageSchema = z.object({
+    items: z.array(taskSummarySchema).max(64), nextCursor: cursorValue.nullable(), snapshotAt: timestamp,
+});
 // Wire types grounded in ResponseViewModel.cs and IntegrationTaskContracts.cs.
 export const upstreamEnvelopeSchema = z.object({ message: z.array(z.string()), statusCode: z.number().int() });
 export const upstreamTaskEnvelopeSchema = upstreamEnvelopeSchema.extend({ data: taskViewSchema });
 export const upstreamValidationEnvelopeSchema = upstreamEnvelopeSchema.extend({
     data: z.object({ errors: z.record(z.string(), z.array(z.string())) }),
 });
+const upstreamListEnvelopeSchema = upstreamEnvelopeSchema.extend({ data: listPageSchema });
 const messages = {
     created: "Task created.", replay: "Initial request recognized; current task returned.", current: "Current task returned.",
     deleted: "External identity was deleted; no task content is available and it was not recreated.",
@@ -93,7 +133,7 @@ const statuses = {
     payload_too_large: 413, rate_limited: 429, upstream_error: 500, unavailable: 503,
 };
 export const toolOutputSchema = z.strictObject({
-    revision: revision.optional(),
+    revision: revisionSchema.optional(),
     outcome: z.enum(outcomes), message: z.string(), httpStatus: z.number().int().min(100).max(599).optional(),
     data: taskViewSchema.optional(), submission: z.enum(["not_sent", "unknown", "confirmed"]).optional(),
     retryAfterSeconds: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -140,6 +180,48 @@ export function formatToolResult(output) {
         throw new Error("invalid_tool_output");
     return { isError: !success.has(parsed.data.outcome), structuredContent: parsed.data,
         content: [{ type: "text", text: JSON.stringify(parsed.data) }] };
+}
+const listSuccessSchema = z.strictObject({
+    outcome: z.literal("listed"), message: z.literal("Task page returned."), httpStatus: z.literal(200),
+    data: listPageSchema,
+});
+export const listOutputSchema = z.union([listSuccessSchema, toolOutputSchema]);
+export function formatListResult(output) {
+    const parsed = listOutputSchema.safeParse(output);
+    if (!parsed.success)
+        throw new Error("invalid_tool_output");
+    return { isError: parsed.data.outcome !== "listed", structuredContent: parsed.data,
+        content: [{ type: "text", text: JSON.stringify(parsed.data) }] };
+}
+export function projectListResponse(httpStatus, wire, limit, retryAfterSeconds, onInvalid) {
+    const invalid = (code) => {
+        onInvalid?.(code);
+        return makeOutput("invalid_response", { httpStatus });
+    };
+    const base = upstreamEnvelopeSchema.safeParse(wire);
+    if (!base.success || base.data.statusCode !== httpStatus)
+        return invalid("bad_envelope");
+    if (httpStatus === 200) {
+        const parsed = upstreamListEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return invalid(parsed.error.issues.some(issue => issue.message === "revision_identity_mismatch")
+                ? "bad_revision_format" : "bad_envelope");
+        if (parsed.data.data.items.length > limit)
+            return invalid("bad_envelope");
+        return { outcome: "listed", message: "Task page returned.", httpStatus: 200, data: parsed.data.data };
+    }
+    if (httpStatus === 400 && !upstreamValidationEnvelopeSchema.safeParse(wire).success)
+        return invalid("bad_envelope");
+    const outcomes = {
+        400: "invalid_input", 401: "unauthorized", 403: "forbidden",
+        429: "rate_limited", 500: "upstream_error", 503: "unavailable",
+    };
+    const outcome = outcomes[httpStatus];
+    // An empty page is 200; 404 has no list meaning and stays an invalid response.
+    if (!outcome)
+        return invalid("bad_envelope");
+    return makeOutput(outcome, { httpStatus,
+        ...(httpStatus === 429 && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
 }
 export function projectResponse(operation, httpStatus, wire, input, retryAfterSeconds, onInvalid) {
     const post = operation === "POST";

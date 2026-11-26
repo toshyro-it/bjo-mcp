@@ -1,7 +1,6 @@
 import { z } from "zod";
-import { getTaskInputSchema, makeOutput, toolOutputSchema, upstreamEnvelopeSchema, validDate, } from "./contracts.js";
-export const revisionSchema = z.string().refine(value => /^"task-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/.test(value)
-    && BigInt(value.slice(42, -1)) <= 9223372036854775807n);
+import { getTaskInputSchema, makeOutput, revisionSchema, toolOutputSchema, upstreamEnvelopeSchema, validDate, } from "./contracts.js";
+export { revisionSchema };
 /**
  * A compressing edge downgrades ETag to W/"..." even though the body revision is
  * strong. The weak form is a transport artefact: strip only the exact W/ prefix
