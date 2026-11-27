@@ -1,5 +1,5 @@
-import { parseRevisionTag, projectRevision, updateTaskInputSchema } from "./revisions.js";
-import { createTaskInputSchema, getTaskInputSchema, listTasksInputSchema, makeOutput, projectListResponse, projectResponse, } from "./contracts.js";
+import { parseRevisionTag, projectLifecycle, projectRevision, updateTaskInputSchema } from "./revisions.js";
+import { createTaskInputSchema, getTaskClassificationInputSchema, getTaskInputSchema, listTagsInputSchema, listTasksInputSchema, makeOutput, projectClassificationMutation, projectClassificationRead, projectListResponse, projectResponse, projectTagsResponse, setTaskArchivedInputSchema, setTaskClassificationInputSchema, setTaskCompletionInputSchema, } from "./contracts.js";
 export const REQUEST_BYTE_LIMIT = 65_536;
 export const RESPONSE_BYTE_LIMIT = 262_144;
 export const DEADLINE_MS = 15_000;
@@ -58,16 +58,60 @@ export function createApiClient(config, dependencies) {
     const clock = dependencies.clock ?? clockDefault;
     async function call(operation, raw, signal) {
         const list = operation === "LIST";
+        const tags = operation === "TAGS";
+        const classificationRead = operation === "CLASSIFICATION_GET";
+        const classificationWrite = operation === "CLASSIFICATION_PUT";
+        const completion = operation === "COMPLETION";
+        const archived = operation === "ARCHIVED";
         const post = operation === "POST" || operation === "PATCH";
+        const mutation = post || classificationWrite || completion || archived;
+        const put = classificationWrite || completion || archived;
         const extended = operation === "REVISION" || operation === "PATCH";
-        const notSent = post ? { submission: "not_sent" } : {};
+        const notSent = mutation ? { submission: "not_sent" } : {};
         let keyed;
         let listing;
+        let catalog;
+        let classification;
+        let completionBody;
+        let archivedBody;
         if (list) {
             const parsed = listTasksInputSchema.safeParse(raw);
             if (!parsed.success)
                 return makeOutput("invalid_input");
             listing = parsed.data;
+        }
+        else if (tags) {
+            const parsed = listTagsInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input");
+            catalog = parsed.data;
+        }
+        else if (classificationRead) {
+            const parsed = getTaskClassificationInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input");
+            keyed = parsed.data;
+        }
+        else if (classificationWrite) {
+            const parsed = setTaskClassificationInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            classification = parsed.data;
+            keyed = { source: parsed.data.source, externalId: parsed.data.externalId };
+        }
+        else if (completion) {
+            const parsed = setTaskCompletionInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            completionBody = parsed.data;
+            keyed = { source: parsed.data.source, externalId: parsed.data.externalId };
+        }
+        else if (archived) {
+            const parsed = setTaskArchivedInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            archivedBody = parsed.data;
+            keyed = { source: parsed.data.source, externalId: parsed.data.externalId };
         }
         else {
             const parsed = (operation === "PATCH" ? updateTaskInputSchema : operation === "POST" ? createTaskInputSchema : getTaskInputSchema).safeParse(raw);
@@ -76,14 +120,29 @@ export function createApiClient(config, dependencies) {
             keyed = parsed.data;
         }
         const patch = operation === "PATCH" ? updateTaskInputSchema.parse(keyed) : undefined;
-        const body = post ? JSON.stringify(patch ? patch.changes : keyed) : undefined;
+        const payload = operation === "POST" ? keyed : operation === "PATCH" ? patch.changes
+            : classificationWrite ? { tagIds: classification.tagIds, primaryTagId: classification.primaryTagId }
+                : completion ? { completed: completionBody.completed, completeChildren: completionBody.completeChildren,
+                    completeParent: completionBody.completeParent }
+                    : archived ? { archived: archivedBody.archived } : undefined;
+        const body = mutation ? JSON.stringify(payload) : undefined;
         if (body !== undefined && new TextEncoder().encode(body).byteLength > REQUEST_BYTE_LIMIT) {
             return makeOutput("payload_too_large", notSent);
         }
         if (signal.aborted)
             return makeOutput("cancelled", notSent);
-        const url = new URL(list ? "/v1/integrations/tasks/list" : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
-        if (list)
+        const url = new URL(tags ? "/v1/integrations/tags"
+            : list ? "/v1/integrations/tasks/list"
+                : classificationRead || classificationWrite ? "/v1/integrations/tasks/classification"
+                    : completion ? "/v1/integrations/tasks/completion"
+                        : archived ? "/v1/integrations/tasks/archived"
+                            : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
+        if (tags) {
+            url.searchParams.set("limit", String(catalog.limit));
+            if (catalog.cursor !== undefined)
+                url.searchParams.set("cursor", catalog.cursor);
+        }
+        else if (list)
             url.search = listQuery(listing);
         else if (operation !== "POST")
             url.search = new URLSearchParams({ source: keyed.source, externalId: keyed.externalId }).toString();
@@ -120,10 +179,14 @@ export function createApiClient(config, dependencies) {
                 await interrupted;
             sent = true;
             const pending = request(url, {
-                method: operation === "REVISION" || list ? "GET" : operation, redirect: "error", credentials: "omit", signal: controller.signal,
+                method: operation === "REVISION" || list || tags || classificationRead ? "GET"
+                    : operation === "PATCH" || operation === "POST" || operation === "GET" ? operation : "PUT",
+                redirect: "error", credentials: "omit", signal: controller.signal,
                 headers: { Accept: "application/json", Authorization: `Bearer ${token}`,
                     ...(identityEncoding ? { "Accept-Encoding": "identity" } : {}),
-                    ...(post ? { "Content-Type": "application/json" } : {}), ...(patch ? { "If-Match": patch.expectedRevision } : {}) },
+                    ...(mutation ? { "Content-Type": "application/json" } : {}),
+                    ...(patch ? { "If-Match": patch.expectedRevision }
+                        : put ? { "If-Match": classification?.expectedRevision ?? completionBody?.expectedRevision ?? archivedBody.expectedRevision } : {}) },
                 ...(body !== undefined ? { body } : {}),
             }).then(received => {
                 if (controller.signal.aborted) {
@@ -180,6 +243,14 @@ export function createApiClient(config, dependencies) {
             catch {
                 rejectResponse("bad_json");
             }
+            if (tags)
+                return settle(projectTagsResponse(response.status, wire, catalog.limit, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
+            if (classificationRead)
+                return settle(projectClassificationRead(response.status, wire, keyed, response.headers.get("etag"), response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
+            if (classificationWrite)
+                return settle(projectClassificationMutation(response.status, wire, keyed, response.headers.get("etag"), response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
+            if (completion || archived)
+                return settle(projectLifecycle(response.status, wire, keyed, response.headers.get("etag"), completion, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
             if (list)
                 return settle(projectListResponse(response.status, wire, listing.limit, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
             if (extended && [200, 410, 412, 428].includes(response.status))
@@ -206,7 +277,7 @@ export function createApiClient(config, dependencies) {
                 : response ? "invalid_response" : "transport_error";
             return makeOutput(outcome, {
                 ...(observedStatus !== undefined ? { httpStatus: observedStatus } : {}),
-                ...(post ? { submission: sent ? "unknown" : "not_sent" } : {}),
+                ...(mutation ? { submission: sent ? "unknown" : "not_sent" } : {}),
             });
         }
         finally {
@@ -229,6 +300,11 @@ export function createApiClient(config, dependencies) {
         createTask: (input, signal) => call("POST", input, signal),
         getTask: (input, signal) => call("GET", input, signal),
         listTasks: (input, signal) => call("LIST", input, signal),
+        listTags: (input, signal) => call("TAGS", input, signal),
+        getTaskClassification: (input, signal) => call("CLASSIFICATION_GET", input, signal),
+        setTaskClassification: (input, signal) => call("CLASSIFICATION_PUT", input, signal),
+        setTaskCompletion: (input, signal) => call("COMPLETION", input, signal),
+        setTaskArchived: (input, signal) => call("ARCHIVED", input, signal),
         getTaskRevision: (input, signal) => call("REVISION", input, signal),
         updateTask: (input, signal) => call("PATCH", input, signal),
     };

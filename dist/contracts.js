@@ -70,6 +70,41 @@ export const revisionSchema = z.string()
     // a malformed long value must be a validation error, not a thrown exception.
     .refine(value => !/^"task-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/.test(value)
     || BigInt(value.slice(42, -1)) <= 9223372036854775807n);
+// Classification is the explicit tag set plus the product's optional primary
+// tag. The API returns tags ordered by id; the adapter refuses a page that
+// breaks the ordering, repeats an id, or names a primary outside the set.
+const classificationTags = z.array(z.object({ id: taskIdValue, name: z.string(), color: z.string().nullable() }));
+export const classificationSchema = z.object({
+    ...identity, taskId: taskIdValue, revision: revisionSchema,
+    primaryTagId: taskIdValue.nullable(), tags: classificationTags,
+}).superRefine((value, ctx) => {
+    const ids = value.tags.map(tag => tag.id.toLowerCase());
+    if (new Set(ids).size !== ids.length)
+        ctx.addIssue({ code: "custom", message: "duplicate_tag" });
+    if (ids.some((id, index) => index > 0 && ids[index - 1] > id))
+        ctx.addIssue({ code: "custom", message: "unsorted_tags" });
+    if (value.primaryTagId !== null && !ids.includes(value.primaryTagId.toLowerCase()))
+        ctx.addIssue({ code: "custom", message: "primary_tag_outside_set" });
+    if (!value.revision.startsWith(`"task-v1-${value.taskId.replaceAll("-", "").toLowerCase()}-`))
+        ctx.addIssue({ code: "custom", message: "revision_identity_mismatch" });
+});
+export const getTaskClassificationInputSchema = getTaskInputSchema;
+export const setTaskClassificationInputSchema = z.strictObject({
+    ...identity, expectedRevision: revisionSchema, tagIds: z.array(taskIdValue), primaryTagId: taskIdValue.nullable(),
+}).superRefine((value, ctx) => {
+    const ids = value.tagIds.map(id => id.toLowerCase());
+    if (new Set(ids).size !== ids.length)
+        ctx.addIssue({ code: "custom", message: "duplicate_tag_id" });
+    if (value.primaryTagId !== null && !ids.includes(value.primaryTagId.toLowerCase()))
+        ctx.addIssue({ code: "custom", message: "primary_tag_not_selected" });
+});
+export const setTaskCompletionInputSchema = z.strictObject({
+    ...identity, expectedRevision: revisionSchema,
+    completed: z.boolean(), completeChildren: z.boolean(), completeParent: z.boolean(),
+});
+export const setTaskArchivedInputSchema = z.strictObject({
+    ...identity, expectedRevision: revisionSchema, archived: z.boolean(),
+});
 export const taskViewSchema = z.discriminatedUnion("availability", [
     z.object({ ...taskIdentity, availability: z.literal("available"), task }),
     z.object({ ...taskIdentity, availability: z.literal("deleted"), task: z.never().optional() }),
@@ -104,6 +139,25 @@ const taskSummarySchema = z.object({
 });
 export const listPageSchema = z.object({
     items: z.array(taskSummarySchema).max(64), nextCursor: cursorValue.nullable(), snapshotAt: timestamp,
+});
+// Catalog of tags owned by the credential's account. The API owns the keyset
+// (id ASC) and the cursor; the adapter validates the closed page it receives.
+const tagSchema = z.object({
+    id: taskIdValue, name: z.string(), color: z.string().nullable(),
+});
+export const tagPageSchema = z.object({
+    items: z.array(tagSchema).max(64), nextCursor: cursorValue.nullable(), snapshotAt: timestamp,
+}).superRefine((value, ctx) => {
+    const ids = value.items.map(item => item.id.toLowerCase());
+    if (new Set(ids).size !== ids.length)
+        ctx.addIssue({ code: "custom", message: "duplicate_tag" });
+    if (ids.some((id, index) => index > 0 && ids[index - 1] > id))
+        ctx.addIssue({ code: "custom", message: "unsorted_tags" });
+});
+export const listTagsInputSchema = z.strictObject({
+    limit: z.number().int().min(1).max(64).default(25).describe("Page size 1..64; default 25. Never a global total."),
+    cursor: cursorValue.optional()
+        .describe("Opaque API continuation, base64url without padding, at most 2048 chars. Do not parse, edit or derive it; it is not a URL, account or query."),
 });
 // Wire types grounded in ResponseViewModel.cs and IntegrationTaskContracts.cs.
 export const upstreamEnvelopeSchema = z.object({ message: z.array(z.string()), statusCode: z.number().int() });
@@ -192,6 +246,161 @@ export function formatListResult(output) {
         throw new Error("invalid_tool_output");
     return { isError: parsed.data.outcome !== "listed", structuredContent: parsed.data,
         content: [{ type: "text", text: JSON.stringify(parsed.data) }] };
+}
+const upstreamTagsEnvelopeSchema = upstreamEnvelopeSchema.extend({ data: tagPageSchema });
+const tagsSuccessSchema = z.strictObject({
+    outcome: z.literal("tags_listed"), message: z.literal("Tag page returned."),
+    httpStatus: z.literal(200), data: tagPageSchema,
+});
+// A read port must never manufacture a task success or tombstone while serving tags.
+const errorOnlySchema = toolOutputSchema.refine(value => value.outcome !== "created" && value.outcome !== "replay" && value.outcome !== "current" && value.outcome !== "deleted");
+export const tagsOutputSchema = z.union([tagsSuccessSchema, errorOnlySchema]);
+export function formatTagsResult(output) {
+    const parsed = tagsOutputSchema.safeParse(output);
+    const safe = parsed.success ? parsed.data : makeOutput("invalid_response");
+    return { isError: safe.outcome !== "tags_listed", structuredContent: safe,
+        content: [{ type: "text", text: JSON.stringify(safe) }] };
+}
+export function projectTagsResponse(httpStatus, wire, limit, retryAfterSeconds, onInvalid) {
+    const invalid = (code) => {
+        onInvalid?.(code);
+        return makeOutput("invalid_response", { httpStatus });
+    };
+    const base = upstreamEnvelopeSchema.safeParse(wire);
+    if (!base.success || base.data.statusCode !== httpStatus)
+        return invalid("bad_envelope");
+    if (httpStatus === 200) {
+        const parsed = upstreamTagsEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return invalid("bad_envelope");
+        if (parsed.data.data.items.length > limit)
+            return invalid("bad_envelope");
+        return { outcome: "tags_listed", message: "Tag page returned.", httpStatus: 200, data: parsed.data.data };
+    }
+    if (httpStatus === 400 && !upstreamValidationEnvelopeSchema.safeParse(wire).success)
+        return invalid("bad_envelope");
+    const outcomes = {
+        400: "invalid_input", 401: "unauthorized", 403: "forbidden",
+        429: "rate_limited", 500: "upstream_error", 503: "unavailable",
+    };
+    const outcome = outcomes[httpStatus];
+    if (!outcome)
+        return invalid("bad_envelope");
+    return makeOutput(outcome, { httpStatus,
+        ...(httpStatus === 429 && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+}
+const upstreamClassificationEnvelopeSchema = upstreamEnvelopeSchema.extend({ data: classificationSchema });
+const upstreamClassificationUpdateEnvelopeSchema = upstreamEnvelopeSchema.extend({
+    data: z.object({ outcome: z.enum(["updated", "unchanged"]), current: classificationSchema }),
+});
+const classificationReadSuccessSchema = z.strictObject({
+    outcome: z.literal("classification_read"), message: z.literal("Task classification returned."),
+    httpStatus: z.literal(200), data: classificationSchema,
+});
+const classificationMutationSuccessSchema = z.strictObject({
+    outcome: z.enum(["updated", "unchanged"]), httpStatus: z.literal(200),
+    data: classificationSchema, submission: z.literal("confirmed"),
+});
+const classificationDeletedSchema = z.strictObject({
+    outcome: z.literal("deleted"), httpStatus: z.literal(410),
+});
+const classificationPreconditionSchema = z.strictObject({
+    outcome: z.enum(["stale_revision", "precondition_required"]),
+    httpStatus: z.union([z.literal(412), z.literal(428)]),
+});
+export const classificationReadOutputSchema = z.union([
+    classificationReadSuccessSchema, classificationDeletedSchema, errorOnlySchema,
+]);
+export const classificationMutationOutputSchema = z.union([
+    classificationMutationSuccessSchema, classificationDeletedSchema, classificationPreconditionSchema, errorOnlySchema,
+]);
+export function formatClassificationResult(output, mutation) {
+    const schema = mutation ? classificationMutationOutputSchema : classificationReadOutputSchema;
+    const parsed = schema.safeParse(output);
+    const safe = parsed.success ? parsed.data
+        : makeOutput("invalid_response", mutation ? { submission: "unknown" } : {});
+    const success = safe.outcome === "classification_read" || safe.outcome === "updated" || safe.outcome === "unchanged";
+    return { isError: !success, structuredContent: safe,
+        content: [{ type: "text", text: JSON.stringify(safe) }] };
+}
+function classificationRevision(etag, current) {
+    if (etag === null)
+        return undefined;
+    const parsed = revisionSchema.safeParse(etag.startsWith("W/") ? etag.slice(2) : etag);
+    if (!parsed.success)
+        return "bad_revision_format";
+    return parsed.data === current.revision ? undefined : "revision_mismatch";
+}
+function classificationInvalid(httpStatus, mutation, code, onInvalid) {
+    onInvalid?.(code);
+    return makeOutput("invalid_response", { httpStatus, ...(mutation ? { submission: "unknown" } : {}) });
+}
+export function projectClassificationRead(httpStatus, wire, input, etag, retryAfterSeconds, onInvalid) {
+    const base = upstreamEnvelopeSchema.safeParse(wire);
+    if (!base.success || base.data.statusCode !== httpStatus)
+        return classificationInvalid(httpStatus, false, "bad_envelope", onInvalid);
+    if (httpStatus === 200) {
+        const parsed = upstreamClassificationEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return classificationInvalid(httpStatus, false, parsed.error.issues.some(issue => issue.message === "revision_identity_mismatch") ? "bad_revision_format" : "bad_envelope", onInvalid);
+        const data = parsed.data.data;
+        if (data.source !== input.source || data.externalId !== input.externalId)
+            return classificationInvalid(httpStatus, false, "identity_mismatch", onInvalid);
+        const revision = classificationRevision(etag, data);
+        if (revision !== undefined)
+            return classificationInvalid(httpStatus, false, revision, onInvalid);
+        return { outcome: "classification_read", message: "Task classification returned.", httpStatus: 200, data };
+    }
+    if (httpStatus === 410)
+        return { outcome: "deleted", httpStatus: 410 };
+    if (httpStatus === 400 && !upstreamValidationEnvelopeSchema.safeParse(wire).success)
+        return classificationInvalid(httpStatus, false, "bad_envelope", onInvalid);
+    const outcomes = {
+        400: "invalid_input", 401: "unauthorized", 403: "forbidden", 404: "not_found",
+        429: "rate_limited", 500: "upstream_error", 503: "unavailable",
+    };
+    const outcome = outcomes[httpStatus];
+    if (!outcome)
+        return classificationInvalid(httpStatus, false, "bad_envelope", onInvalid);
+    return makeOutput(outcome, { httpStatus,
+        ...(httpStatus === 429 && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+}
+export function projectClassificationMutation(httpStatus, wire, input, etag, retryAfterSeconds, onInvalid) {
+    const base = upstreamEnvelopeSchema.safeParse(wire);
+    if (!base.success || base.data.statusCode !== httpStatus)
+        return classificationInvalid(httpStatus, true, "bad_envelope", onInvalid);
+    if (httpStatus === 200) {
+        const parsed = upstreamClassificationUpdateEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return classificationInvalid(httpStatus, true, parsed.error.issues.some(issue => issue.message === "revision_identity_mismatch") ? "bad_revision_format" : "bad_envelope", onInvalid);
+        const current = parsed.data.data.current;
+        if (current.source !== input.source || current.externalId !== input.externalId)
+            return classificationInvalid(httpStatus, true, "identity_mismatch", onInvalid);
+        const revision = classificationRevision(etag, current);
+        if (revision !== undefined)
+            return classificationInvalid(httpStatus, true, revision, onInvalid);
+        return { outcome: parsed.data.data.outcome, httpStatus: 200, data: current, submission: "confirmed" };
+    }
+    if (httpStatus === 410)
+        return { outcome: "deleted", httpStatus: 410 };
+    if (httpStatus === 412 || httpStatus === 428) {
+        const envelope = upstreamEnvelopeSchema.safeParse(wire);
+        if (!envelope.success || envelope.data.statusCode !== httpStatus)
+            return classificationInvalid(httpStatus, true, "bad_envelope", onInvalid);
+        return { outcome: httpStatus === 412 ? "stale_revision" : "precondition_required", httpStatus };
+    }
+    if (httpStatus === 400 && !upstreamValidationEnvelopeSchema.safeParse(wire).success)
+        return classificationInvalid(httpStatus, true, "bad_envelope", onInvalid);
+    const outcomes = {
+        400: "invalid_input", 401: "unauthorized", 403: "forbidden", 404: "not_found",
+        413: "payload_too_large", 429: "rate_limited", 500: "upstream_error", 503: "unavailable",
+    };
+    const outcome = outcomes[httpStatus];
+    if (!outcome)
+        return classificationInvalid(httpStatus, true, "bad_envelope", onInvalid);
+    return makeOutput(outcome, { httpStatus,
+        submission: httpStatus >= 500 ? "unknown" : "confirmed",
+        ...(httpStatus === 429 && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
 }
 export function projectListResponse(httpStatus, wire, limit, retryAfterSeconds, onInvalid) {
     const invalid = (code) => {
