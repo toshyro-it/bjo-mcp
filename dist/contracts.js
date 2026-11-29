@@ -466,3 +466,274 @@ export function projectResponse(operation, httpStatus, wire, input, retryAfterSe
         ...(post ? { submission: httpStatus >= 500 ? "unknown" : "confirmed" } : {}),
         ...(httpStatus === 429 && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}), });
 }
+// ---------------------------------------------------------------------------
+// Tag catalog management (INT-01). The tag owns a "tag-v1" strong revision,
+// independent from the task revision and from the editorial content hash.
+// Caller-assigned tagId is the stable creation identity; nothing here generates
+// or replaces it. The API owns account scope, name/color rules and the
+// transactional refusal of linked tags.
+// ---------------------------------------------------------------------------
+export const tagIdValue = taskIdValue;
+export const tagRevisionSchema = z.string()
+    .regex(/^"tag-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/)
+    // Recheck before BigInt: a malformed long value must be a local validation
+    // error, never a thrown exception.
+    .refine(value => !/^"tag-v1-[0-9a-f]{32}-[1-9][0-9]{0,18}"$/.test(value)
+    || BigInt(value.slice(41, -1)) <= 9223372036854775807n);
+function tagRevisionNames(revision, id) {
+    return revision.startsWith(`"tag-v1-${id.replaceAll("-", "").toLowerCase()}-`);
+}
+const tagViewSchema = z.object({
+    id: taskIdValue, name: z.string(), color: z.string().nullable(), revision: tagRevisionSchema,
+}).superRefine((value, ctx) => {
+    if (!tagRevisionNames(value.revision, value.id))
+        ctx.addIssue({ code: "custom", message: "revision_identity_mismatch" });
+});
+export const getTagInputSchema = z.strictObject({ tagId: taskIdValue });
+export const createTagInputSchema = z.strictObject({
+    tagId: taskIdValue, name: z.string(), color: z.string().nullable(),
+});
+export const updateTagInputSchema = z.strictObject({
+    tagId: taskIdValue, expectedRevision: tagRevisionSchema, name: z.string(), color: z.string().nullable(),
+}).superRefine((value, ctx) => {
+    if (!tagRevisionNames(value.expectedRevision, value.tagId))
+        ctx.addIssue({ code: "custom", message: "revision_identity_mismatch" });
+});
+export const deleteTagInputSchema = z.strictObject({
+    tagId: taskIdValue, expectedRevision: tagRevisionSchema, confirm: z.literal(true),
+}).superRefine((value, ctx) => {
+    if (!tagRevisionNames(value.expectedRevision, value.tagId))
+        ctx.addIssue({ code: "custom", message: "revision_identity_mismatch" });
+});
+const tagConflictMessage = "Tag request conflicts with the current catalog or with a linked task; nothing was overwritten or removed.";
+const tagGoneMessage = "Tag identity was deleted; no tag content is available and it was not recreated.";
+const tagCreatedSchema = z.strictObject({
+    outcome: z.literal("tag_created"), message: z.literal("Tag created."), httpStatus: z.literal(201),
+    data: tagViewSchema, submission: z.literal("confirmed"),
+});
+const tagReplaySchema = z.strictObject({
+    outcome: z.literal("tag_replay"), message: z.literal("Initial tag request recognized; current tag returned."),
+    httpStatus: z.literal(200), data: tagViewSchema, submission: z.literal("confirmed"),
+});
+const tagReadSchema = z.strictObject({
+    outcome: z.literal("tag_read"), message: z.literal("Current tag returned."), httpStatus: z.literal(200), data: tagViewSchema,
+});
+const tagUpdatedSchema = z.strictObject({
+    outcome: z.literal("tag_updated"), message: z.literal("Tag updated."), httpStatus: z.literal(200),
+    data: tagViewSchema, submission: z.literal("confirmed"),
+});
+const tagUnchangedSchema = z.strictObject({
+    outcome: z.literal("tag_unchanged"), message: z.literal("Tag unchanged."), httpStatus: z.literal(200),
+    data: tagViewSchema, submission: z.literal("confirmed"),
+});
+const tagDeletedDataSchema = z.object({ id: taskIdValue, revision: tagRevisionSchema })
+    .superRefine((value, ctx) => {
+    if (!tagRevisionNames(value.revision, value.id))
+        ctx.addIssue({ code: "custom", message: "revision_identity_mismatch" });
+});
+const tagDeletedSchema = z.strictObject({
+    outcome: z.literal("tag_deleted"), message: z.literal("Tag deleted."), httpStatus: z.literal(200),
+    data: tagDeletedDataSchema, submission: z.literal("confirmed"),
+});
+const tagGoneMutationSchema = z.strictObject({
+    outcome: z.literal("tag_gone"), message: z.literal(tagGoneMessage), httpStatus: z.literal(410),
+    submission: z.literal("confirmed"),
+});
+const tagGoneReadSchema = z.strictObject({
+    outcome: z.literal("tag_gone"), message: z.literal(tagGoneMessage), httpStatus: z.literal(410),
+});
+const tagConflictSchema = z.strictObject({
+    outcome: z.literal("tag_conflict"), message: z.literal(tagConflictMessage), httpStatus: z.literal(409),
+    submission: z.literal("confirmed").optional(),
+});
+const tagPreconditionSchema = z.strictObject({
+    outcome: z.enum(["stale_revision", "precondition_required"]), httpStatus: z.union([z.literal(412), z.literal(428)]),
+    submission: z.literal("confirmed"),
+});
+// Generic failures never manufacture a tag success; shared task-only outcomes
+// (created/replay/current/deleted/conflict) stay out of every tag schema.
+const tagFailureSchema = toolOutputSchema.refine(value => value.outcome !== "created" && value.outcome !== "replay" && value.outcome !== "current"
+    && value.outcome !== "deleted" && value.outcome !== "conflict");
+export const tagCreateOutputSchema = z.union([
+    tagCreatedSchema, tagReplaySchema, tagGoneMutationSchema, tagConflictSchema, tagFailureSchema,
+]);
+export const tagReadOutputSchema = z.union([tagReadSchema, tagGoneReadSchema, tagFailureSchema]);
+export const tagUpdateOutputSchema = z.union([
+    tagUpdatedSchema, tagUnchangedSchema, tagGoneMutationSchema, tagConflictSchema, tagPreconditionSchema, tagFailureSchema,
+]);
+export const tagDeleteOutputSchema = z.union([
+    tagDeletedSchema, tagGoneMutationSchema, tagConflictSchema, tagPreconditionSchema, tagFailureSchema,
+]);
+const tagCreatedEnvelopeSchema = upstreamEnvelopeSchema.extend({
+    statusCode: z.literal(201), data: z.object({ outcome: z.literal("created"), current: tagViewSchema }),
+});
+const tagReplayEnvelopeSchema = upstreamEnvelopeSchema.extend({
+    statusCode: z.literal(200), data: z.object({ outcome: z.literal("replay"), current: tagViewSchema }),
+});
+const tagReadEnvelopeSchema = upstreamEnvelopeSchema.extend({ statusCode: z.literal(200), data: tagViewSchema });
+const tagUpdateEnvelopeSchema = upstreamEnvelopeSchema.extend({
+    statusCode: z.literal(200),
+    data: z.object({ outcome: z.enum(["updated", "unchanged"]), current: tagViewSchema }),
+});
+const tagDeleteEnvelopeSchema = upstreamEnvelopeSchema.extend({
+    statusCode: z.literal(200),
+    data: tagDeletedDataSchema.and(z.object({ outcome: z.literal("deleted") })),
+});
+/** Weak validator from a compressing edge keeps the same opaque revision value. */
+export function parseTagRevisionTag(raw) {
+    if (raw === null || raw === undefined)
+        return undefined;
+    const parsed = tagRevisionSchema.safeParse(raw.startsWith("W/") ? raw.slice(2) : raw);
+    return parsed.success ? parsed.data : undefined;
+}
+function tagRevisionFailure(error) {
+    return error.issues.some(issue => issue.message === "revision_identity_mismatch") ? "bad_revision_format" : "bad_envelope";
+}
+function tagEtagFailure(etag, revision) {
+    if (etag === null)
+        return undefined;
+    const parsed = parseTagRevisionTag(etag);
+    if (parsed === undefined)
+        return "bad_revision_format";
+    return parsed === revision ? undefined : "revision_mismatch";
+}
+function tagInvalid(httpStatus, mutation, code, onInvalid) {
+    onInvalid?.(code);
+    return makeOutput("invalid_response", { httpStatus, ...(mutation ? { submission: "unknown" } : {}) });
+}
+function tagEnvelope(httpStatus, wire) {
+    const base = upstreamEnvelopeSchema.safeParse(wire);
+    return base.success && base.data.statusCode === httpStatus;
+}
+function tagCommonError(httpStatus, wire, mutation, retryAfterSeconds) {
+    if (httpStatus === 400) {
+        if (!upstreamValidationEnvelopeSchema.safeParse(wire).success)
+            return undefined;
+        return makeOutput("invalid_input", { httpStatus, ...(mutation ? { submission: "confirmed" } : {}) });
+    }
+    const outcomes = {
+        401: "unauthorized", 403: "forbidden", 404: "not_found",
+        413: "payload_too_large", 429: "rate_limited", 500: "upstream_error", 503: "unavailable",
+    };
+    const outcome = outcomes[httpStatus];
+    if (!outcome)
+        return undefined;
+    return makeOutput(outcome, { httpStatus,
+        ...(mutation ? { submission: httpStatus >= 500 ? "unknown" : "confirmed" } : {}),
+        ...(httpStatus === 429 && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+}
+export function projectTagCreate(httpStatus, wire, input, etag, retryAfterSeconds, onInvalid) {
+    const invalid = (code) => tagInvalid(httpStatus, true, code, onInvalid);
+    if (!tagEnvelope(httpStatus, wire))
+        return invalid("bad_envelope");
+    if (httpStatus === 201 || httpStatus === 200) {
+        const parsed = (httpStatus === 201 ? tagCreatedEnvelopeSchema : tagReplayEnvelopeSchema).safeParse(wire);
+        if (!parsed.success)
+            return invalid(tagRevisionFailure(parsed.error));
+        const current = parsed.data.data.current;
+        if (current.id.toLowerCase() !== input.tagId.toLowerCase())
+            return invalid("identity_mismatch");
+        const mismatch = tagEtagFailure(etag, current.revision);
+        if (mismatch !== undefined)
+            return invalid(mismatch);
+        return httpStatus === 201
+            ? { outcome: "tag_created", message: "Tag created.", httpStatus: 201, data: current, submission: "confirmed" }
+            : { outcome: "tag_replay", message: "Initial tag request recognized; current tag returned.",
+                httpStatus: 200, data: current, submission: "confirmed" };
+    }
+    if (httpStatus === 409)
+        return { outcome: "tag_conflict", message: tagConflictMessage, httpStatus: 409, submission: "confirmed" };
+    if (httpStatus === 410)
+        return { outcome: "tag_gone", message: tagGoneMessage, httpStatus: 410, submission: "confirmed" };
+    return tagCommonError(httpStatus, wire, true, retryAfterSeconds) ?? invalid("bad_envelope");
+}
+export function projectTagRead(httpStatus, wire, input, etag, retryAfterSeconds, onInvalid) {
+    const invalid = (code) => tagInvalid(httpStatus, false, code, onInvalid);
+    if (!tagEnvelope(httpStatus, wire))
+        return invalid("bad_envelope");
+    if (httpStatus === 200) {
+        const parsed = tagReadEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return invalid(tagRevisionFailure(parsed.error));
+        if (parsed.data.data.id.toLowerCase() !== input.tagId.toLowerCase())
+            return invalid("identity_mismatch");
+        const mismatch = tagEtagFailure(etag, parsed.data.data.revision);
+        if (mismatch !== undefined)
+            return invalid(mismatch);
+        return { outcome: "tag_read", message: "Current tag returned.", httpStatus: 200, data: parsed.data.data };
+    }
+    if (httpStatus === 410)
+        return { outcome: "tag_gone", message: tagGoneMessage, httpStatus: 410 };
+    return tagCommonError(httpStatus, wire, false, retryAfterSeconds) ?? invalid("bad_envelope");
+}
+export function projectTagUpdate(httpStatus, wire, input, etag, retryAfterSeconds, onInvalid) {
+    const invalid = (code) => tagInvalid(httpStatus, true, code, onInvalid);
+    if (!tagEnvelope(httpStatus, wire))
+        return invalid("bad_envelope");
+    if (httpStatus === 200) {
+        const parsed = tagUpdateEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return invalid(tagRevisionFailure(parsed.error));
+        const current = parsed.data.data.current;
+        if (current.id.toLowerCase() !== input.tagId.toLowerCase())
+            return invalid("identity_mismatch");
+        const mismatch = tagEtagFailure(etag, current.revision);
+        if (mismatch !== undefined)
+            return invalid(mismatch);
+        return parsed.data.data.outcome === "updated"
+            ? { outcome: "tag_updated", message: "Tag updated.", httpStatus: 200, data: current, submission: "confirmed" }
+            : { outcome: "tag_unchanged", message: "Tag unchanged.", httpStatus: 200, data: current, submission: "confirmed" };
+    }
+    if (httpStatus === 409)
+        return { outcome: "tag_conflict", message: tagConflictMessage, httpStatus: 409, submission: "confirmed" };
+    if (httpStatus === 410)
+        return { outcome: "tag_gone", message: tagGoneMessage, httpStatus: 410, submission: "confirmed" };
+    if (httpStatus === 412 || httpStatus === 428)
+        return { outcome: httpStatus === 412 ? "stale_revision" : "precondition_required", httpStatus, submission: "confirmed" };
+    return tagCommonError(httpStatus, wire, true, retryAfterSeconds) ?? invalid("bad_envelope");
+}
+export function projectTagDelete(httpStatus, wire, input, etag, retryAfterSeconds, onInvalid) {
+    const invalid = (code) => tagInvalid(httpStatus, true, code, onInvalid);
+    if (!tagEnvelope(httpStatus, wire))
+        return invalid("bad_envelope");
+    if (httpStatus === 200) {
+        const parsed = tagDeleteEnvelopeSchema.safeParse(wire);
+        if (!parsed.success)
+            return invalid(tagRevisionFailure(parsed.error));
+        const data = parsed.data.data;
+        if (data.id.toLowerCase() !== input.tagId.toLowerCase())
+            return invalid("identity_mismatch");
+        const mismatch = tagEtagFailure(etag, data.revision);
+        if (mismatch !== undefined)
+            return invalid(mismatch);
+        return { outcome: "tag_deleted", message: "Tag deleted.", httpStatus: 200,
+            data: { id: data.id, revision: data.revision }, submission: "confirmed" };
+    }
+    if (httpStatus === 409)
+        return { outcome: "tag_conflict", message: tagConflictMessage, httpStatus: 409, submission: "confirmed" };
+    if (httpStatus === 410)
+        return { outcome: "tag_gone", message: tagGoneMessage, httpStatus: 410, submission: "confirmed" };
+    if (httpStatus === 412 || httpStatus === 428)
+        return { outcome: httpStatus === 412 ? "stale_revision" : "precondition_required", httpStatus, submission: "confirmed" };
+    return tagCommonError(httpStatus, wire, true, retryAfterSeconds) ?? invalid("bad_envelope");
+}
+const tagSuccessOutcomes = new Set(["tag_created", "tag_replay", "tag_read", "tag_updated", "tag_unchanged", "tag_deleted"]);
+function formatTagResult(schema, output, mutation) {
+    const parsed = schema.safeParse(output);
+    const safe = parsed.success ? parsed.data
+        : makeOutput("invalid_response", mutation ? { submission: "unknown" } : {});
+    return { isError: !tagSuccessOutcomes.has(safe.outcome), structuredContent: safe,
+        content: [{ type: "text", text: JSON.stringify(safe) }] };
+}
+export function formatCreateTagResult(output) {
+    return formatTagResult(tagCreateOutputSchema, output, true);
+}
+export function formatTagReadResult(output) {
+    return formatTagResult(tagReadOutputSchema, output, false);
+}
+export function formatUpdateTagResult(output) {
+    return formatTagResult(tagUpdateOutputSchema, output, true);
+}
+export function formatDeleteTagResult(output) {
+    return formatTagResult(tagDeleteOutputSchema, output, true);
+}

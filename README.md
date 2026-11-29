@@ -1,14 +1,14 @@
 # BJO MCP
 
-Versão atual: **0.3.0** — catálogo de tags, classificação e ciclo de vida de
-tarefas. As novas `list_tags`, `get_task_classification`,
-`set_task_classification`, `set_task_completion` e `set_task_archived` operam na
-conta da credencial, com `If-Match` nas mutações; as cinco ferramentas
-anteriores, os requisitos e a instalação continuam iguais aos de `0.2.0`.
+Versão atual: **0.4.0** — catálogo de tags, classificação e ciclo de vida de
+tarefas. As novas `create_tag`, `get_tag`, `update_tag` e `delete_tag` operam na
+conta da credencial com revisão própria `tag-v1`; exclusão exige `confirm:true`
+e é recusada enquanto houver vínculo. As dez ferramentas anteriores, os
+requisitos e a instalação continuam iguais aos de `0.3.0`.
 Séries `0.x` não prometem estabilidade de contrato; mudanças incompatíveis podem
 ocorrer em versões menores seguintes.
 
-Adaptador MCP local (stdio) para tarefas de integração do BJO. Expõe dez ferramentas:
+Adaptador MCP local (stdio) para tarefas de integração do BJO. Expõe quatorze ferramentas:
 
 - `create_task`
 - `get_task`
@@ -16,6 +16,10 @@ Adaptador MCP local (stdio) para tarefas de integração do BJO. Expõe dez ferr
 - `update_task`
 - `list_tasks`
 - `list_tags`
+- `create_tag`
+- `get_tag`
+- `update_tag`
+- `delete_tag`
 - `get_task_classification`
 - `set_task_classification`
 - `set_task_completion`
@@ -78,6 +82,10 @@ Credenciais nunca devem aparecer em argumentos de linha de comando, arquivos ver
 - `update_task` envia `If-Match` com a revisão esperada; conflito não escreve. Não há retry automático, inclusive para limites de taxa ou erro de servidor: resultado incerto de escrita deve ser reconciliado explicitamente.
 - `list_tasks` lê uma página de resumos com filtros opcionais (`state`, datas, prioridade, `updatedSince`, arquivadas) e `limit` 1..64. O `cursor` é opaco, pertence à API e só vale para os mesmos filtros e limite. Não há paginação automática nem sincronização; página vazia é resposta válida. A disponibilidade depende do endpoint de listagem publicado na API do BJO.
 - `list_tags` lê uma página do catálogo de tags (`id`, `name`, `color`) com `limit` 1..64 e cursor opaco. Não interpreta nem valida formato de cor e não promete snapshot transacional do catálogo.
+- `create_tag` cria uma tag com `tagId` UUID estável atribuído e persistido pelo chamador antes do primeiro envio. Repetir o pedido inicial devolve a tag atual (`tag_replay`); pedido divergente para o mesmo `tagId` responde `tag_conflict` sem escrever; identidade excluída responde `tag_gone` e não é recriada. `name` e `color` são obrigatórios, e `color` pode ser `null`.
+- `get_tag` lê uma tag por `tagId`, com revisão própria `tag-v1`. 404 não prova que um POST em voo não concluirá.
+- `update_tag` exige `tagId`, `expectedRevision` `tag-v1`, `name` e `color`, e envia `If-Match`. Revisão de tarefa (`task-v1`) não é aceita. 412 não escreve: releia e reconcilie.
+- `delete_tag` exige `expectedRevision` e `confirm:true`; a API recusa com 409 enquanto houver vínculo, inclusive principal em subtarefas. O adaptador nunca remove vínculos, promove principal nem apaga tarefas. Repetir o pedido original devolve o mesmo resultado sem nova escrita.
 - `get_task_classification` lê a classificação da tarefa e a revisão forte, que é a precondição das mutações.
 - `set_task_classification` substitui o conjunto de tags com `If-Match`. Lista vazia limpa o conjunto; a tag principal precisa pertencer ao conjunto enviado ou ser nula — o adaptador não escolhe principal implicitamente.
 - `set_task_completion` envia `completed`, `completeChildren` e `completeParent` explícitos. HTTP 409 devolve `confirmation_required`: é erro, não retry, e nenhuma flag é decidida pelo adaptador.

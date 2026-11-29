@@ -1,5 +1,5 @@
 import { parseRevisionTag, projectLifecycle, projectRevision, updateTaskInputSchema } from "./revisions.js";
-import { createTaskInputSchema, getTaskClassificationInputSchema, getTaskInputSchema, listTagsInputSchema, listTasksInputSchema, makeOutput, projectClassificationMutation, projectClassificationRead, projectListResponse, projectResponse, projectTagsResponse, setTaskArchivedInputSchema, setTaskClassificationInputSchema, setTaskCompletionInputSchema, } from "./contracts.js";
+import { createTagInputSchema, createTaskInputSchema, deleteTagInputSchema, getTagInputSchema, getTaskClassificationInputSchema, getTaskInputSchema, listTagsInputSchema, listTasksInputSchema, makeOutput, projectClassificationMutation, projectClassificationRead, projectListResponse, projectResponse, projectTagCreate, projectTagDelete, projectTagRead, projectTagUpdate, projectTagsResponse, setTaskArchivedInputSchema, setTaskClassificationInputSchema, setTaskCompletionInputSchema, updateTagInputSchema, } from "./contracts.js";
 export const REQUEST_BYTE_LIMIT = 65_536;
 export const RESPONSE_BYTE_LIMIT = 262_144;
 export const DEADLINE_MS = 15_000;
@@ -63,8 +63,14 @@ export function createApiClient(config, dependencies) {
         const classificationWrite = operation === "CLASSIFICATION_PUT";
         const completion = operation === "COMPLETION";
         const archived = operation === "ARCHIVED";
+        const tagCreate = operation === "TAG_CREATE";
+        const tagRead = operation === "TAG_GET";
+        const tagUpdate = operation === "TAG_UPDATE";
+        const tagDelete = operation === "TAG_DELETE";
+        const tagOperation = tagCreate || tagRead || tagUpdate || tagDelete;
+        const tagMutation = tagCreate || tagUpdate || tagDelete;
         const post = operation === "POST" || operation === "PATCH";
-        const mutation = post || classificationWrite || completion || archived;
+        const mutation = post || classificationWrite || completion || archived || tagMutation;
         const put = classificationWrite || completion || archived;
         const extended = operation === "REVISION" || operation === "PATCH";
         const notSent = mutation ? { submission: "not_sent" } : {};
@@ -74,6 +80,10 @@ export function createApiClient(config, dependencies) {
         let classification;
         let completionBody;
         let archivedBody;
+        let tagCreateBody;
+        let tagKey;
+        let tagUpdateBody;
+        let tagDeleteBody;
         if (list) {
             const parsed = listTasksInputSchema.safeParse(raw);
             if (!parsed.success)
@@ -85,6 +95,30 @@ export function createApiClient(config, dependencies) {
             if (!parsed.success)
                 return makeOutput("invalid_input");
             catalog = parsed.data;
+        }
+        else if (tagCreate) {
+            const parsed = createTagInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            tagCreateBody = parsed.data;
+        }
+        else if (tagRead) {
+            const parsed = getTagInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input");
+            tagKey = parsed.data;
+        }
+        else if (tagUpdate) {
+            const parsed = updateTagInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            tagUpdateBody = parsed.data;
+        }
+        else if (tagDelete) {
+            const parsed = deleteTagInputSchema.safeParse(raw);
+            if (!parsed.success)
+                return makeOutput("invalid_input", notSent);
+            tagDeleteBody = parsed.data;
         }
         else if (classificationRead) {
             const parsed = getTaskClassificationInputSchema.safeParse(raw);
@@ -124,19 +158,25 @@ export function createApiClient(config, dependencies) {
             : classificationWrite ? { tagIds: classification.tagIds, primaryTagId: classification.primaryTagId }
                 : completion ? { completed: completionBody.completed, completeChildren: completionBody.completeChildren,
                     completeParent: completionBody.completeParent }
-                    : archived ? { archived: archivedBody.archived } : undefined;
+                    : archived ? { archived: archivedBody.archived }
+                        : tagCreate ? { tagId: tagCreateBody.tagId, name: tagCreateBody.name, color: tagCreateBody.color }
+                            : tagUpdate ? { name: tagUpdateBody.name, color: tagUpdateBody.color }
+                                : tagDelete ? { confirm: true } : undefined;
         const body = mutation ? JSON.stringify(payload) : undefined;
         if (body !== undefined && new TextEncoder().encode(body).byteLength > REQUEST_BYTE_LIMIT) {
             return makeOutput("payload_too_large", notSent);
         }
         if (signal.aborted)
             return makeOutput("cancelled", notSent);
-        const url = new URL(tags ? "/v1/integrations/tags"
-            : list ? "/v1/integrations/tasks/list"
-                : classificationRead || classificationWrite ? "/v1/integrations/tasks/classification"
-                    : completion ? "/v1/integrations/tasks/completion"
-                        : archived ? "/v1/integrations/tasks/archived"
-                            : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
+        const tagPath = tagRead ? tagKey.tagId : tagUpdate ? tagUpdateBody.tagId : tagDelete ? tagDeleteBody.tagId : undefined;
+        const url = new URL(tagCreate ? "/v1/integrations/tags"
+            : tagPath !== undefined ? `/v1/integrations/tags/${encodeURIComponent(tagPath)}`
+                : tags ? "/v1/integrations/tags"
+                    : list ? "/v1/integrations/tasks/list"
+                        : classificationRead || classificationWrite ? "/v1/integrations/tasks/classification"
+                            : completion ? "/v1/integrations/tasks/completion"
+                                : archived ? "/v1/integrations/tasks/archived"
+                                    : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
         if (tags) {
             url.searchParams.set("limit", String(catalog.limit));
             if (catalog.cursor !== undefined)
@@ -144,7 +184,7 @@ export function createApiClient(config, dependencies) {
         }
         else if (list)
             url.search = listQuery(listing);
-        else if (operation !== "POST")
+        else if (!tagOperation && operation !== "POST")
             url.search = new URLSearchParams({ source: keyed.source, externalId: keyed.externalId }).toString();
         const controller = new AbortController();
         let timedOut = false;
@@ -179,14 +219,17 @@ export function createApiClient(config, dependencies) {
                 await interrupted;
             sent = true;
             const pending = request(url, {
-                method: operation === "REVISION" || list || tags || classificationRead ? "GET"
-                    : operation === "PATCH" || operation === "POST" || operation === "GET" ? operation : "PUT",
+                method: tagCreate ? "POST" : tagRead ? "GET" : tagUpdate ? "PATCH" : tagDelete ? "DELETE"
+                    : operation === "REVISION" || list || tags || classificationRead ? "GET"
+                        : operation === "PATCH" || operation === "POST" || operation === "GET" ? operation : "PUT",
                 redirect: "error", credentials: "omit", signal: controller.signal,
                 headers: { Accept: "application/json", Authorization: `Bearer ${token}`,
                     ...(identityEncoding ? { "Accept-Encoding": "identity" } : {}),
                     ...(mutation ? { "Content-Type": "application/json" } : {}),
                     ...(patch ? { "If-Match": patch.expectedRevision }
-                        : put ? { "If-Match": classification?.expectedRevision ?? completionBody?.expectedRevision ?? archivedBody.expectedRevision } : {}) },
+                        : tagUpdate ? { "If-Match": tagUpdateBody.expectedRevision }
+                            : tagDelete ? { "If-Match": tagDeleteBody.expectedRevision }
+                                : put ? { "If-Match": classification?.expectedRevision ?? completionBody?.expectedRevision ?? archivedBody.expectedRevision } : {}) },
                 ...(body !== undefined ? { body } : {}),
             }).then(received => {
                 if (controller.signal.aborted) {
@@ -243,6 +286,14 @@ export function createApiClient(config, dependencies) {
             catch {
                 rejectResponse("bad_json");
             }
+            if (tagCreate)
+                return settle(projectTagCreate(response.status, wire, tagCreateBody, response.headers.get("etag"), response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
+            if (tagRead)
+                return settle(projectTagRead(response.status, wire, tagKey, response.headers.get("etag"), response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
+            if (tagUpdate)
+                return settle(projectTagUpdate(response.status, wire, tagUpdateBody, response.headers.get("etag"), response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
+            if (tagDelete)
+                return settle(projectTagDelete(response.status, wire, tagDeleteBody, response.headers.get("etag"), response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
             if (tags)
                 return settle(projectTagsResponse(response.status, wire, catalog.limit, response.status === 429 ? parseRetryAfter(response.headers.get("retry-after"), clock.now()) : undefined, report));
             if (classificationRead)
@@ -307,5 +358,9 @@ export function createApiClient(config, dependencies) {
         setTaskArchived: (input, signal) => call("ARCHIVED", input, signal),
         getTaskRevision: (input, signal) => call("REVISION", input, signal),
         updateTask: (input, signal) => call("PATCH", input, signal),
+        createTag: (input, signal) => call("TAG_CREATE", input, signal),
+        getTag: (input, signal) => call("TAG_GET", input, signal),
+        updateTag: (input, signal) => call("TAG_UPDATE", input, signal),
+        deleteTag: (input, signal) => call("TAG_DELETE", input, signal),
     };
 }
