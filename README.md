@@ -1,10 +1,15 @@
 # BJO MCP
 
-Versão atual: **0.4.0** — catálogo de tags, classificação e ciclo de vida de
-tarefas. As novas `create_tag`, `get_tag`, `update_tag` e `delete_tag` operam na
-conta da credencial com revisão própria `tag-v1`; exclusão exige `confirm:true`
-e é recusada enquanto houver vínculo. As dez ferramentas anteriores, os
-requisitos e a instalação continuam iguais aos de `0.3.0`.
+<!-- ###AI-CHECK-UTF8###: ação, validação, revisão. -->
+
+Versão atual: **0.5.0** — prefixo público opcional `/api` no endereço da API.
+`BJO_API_URL` aceita a origem raiz legada ou exatamente a base `/api`, com slash
+final opcional; a base é só prefixo de montagem, as rotas continuam `/v1/...` e o
+pedido efetivo vira `/api/v1/...` somente quando `/api` está configurado.
+`/api/v1` é recusado. As quatorze ferramentas, os campos e a paginação manual
+continuam iguais aos de `0.4.0`; nenhuma tool faz retry. A distribuição anterior
+verificada é `0.4.0`; a disponibilização de `0.5.0` é comprovada pelos destinos e
+pelo `provenance.json`.
 Séries `0.x` não prometem estabilidade de contrato; mudanças incompatíveis podem
 ocorrer em versões menores seguintes.
 
@@ -58,7 +63,8 @@ node /caminho/para/bjo-mcp/bin/bjo-mcp.mjs
 Este repositório é a distribuição pública. Cada publicação é um commit em `main`,
 e a identidade da versão é o par entre a versão do `package.json` e o commit de
 origem registrado no `provenance.json` gerado na exportação. Não há publicação em
-npm; cada versão publicada tem tag anotada no repositório de origem.
+npm. Tags anotadas na origem, quando emitidas pelo fluxo próprio, complementam
+o rastreio; não substituem a identidade de versão e origem no `provenance.json`.
 
 ## Configuração
 
@@ -66,7 +72,7 @@ O operador injeta as variáveis no ambiente privado do processo, antes de inicia
 
 | Variável | Obrigatória | Regra |
 |---|---|---|
-| `BJO_API_URL` | sim | Origem raiz HTTPS da API (host da API, não o frontend). |
+| `BJO_API_URL` | sim | Origem raiz HTTPS da API (host da API, não o frontend) ou exatamente a base `/api`, com slash final opcional. A base `/api` não inclui as rotas: elas continuam `/v1/...`, resultando em `/api/v1/...`. Não use `/api/v1` nem path arbitrário. |
 | `BJO_API_TOKEN` | sim | Segredo ASCII sem espaços ou controles. O processo adiciona `Bearer `. |
 | `BJO_MCP_ALLOW_LOOPBACK_HTTP` | não | Ausente equivale a `false`. Aceita apenas `true`/`false`; HTTP só em loopback literal. |
 | `BJO_MCP_IDENTITY_ENCODING` | não | Ausente equivale a `true`. Aceita apenas `true`/`false`; `true` envia `Accept-Encoding: identity` para receber o validador forte. |

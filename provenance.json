@@ -2,20 +2,20 @@
   "schemaVersion": 1,
   "tool": "tools/export-public.mjs@1",
   "package": "@bjo/mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "MIT",
-  "sourceCommit": "8e75d5e23a80760282dd73a18b52f19a930fe57a",
+  "sourceCommit": "cc4514c6d892c8b4ba90966b7abcf42597161b6e",
   "typescript": "5.9.3",
   "inputs": [
     {
       "path": "package.json",
-      "blob": "55a7310948edff348a189b488f75f8c9fe427516",
-      "sha256": "059ae3601c5cc2ba958793064634c389563453da2607e788b5fb3e0f85d51c7c"
+      "blob": "d2148f7c191c97d4b4a1a0294a0c23a18a28fa17",
+      "sha256": "e96d29c03fb8be15bc8186c8f49c7836976297c2c73ea7cb267c50b8b55014dd"
     },
     {
       "path": "package-lock.json",
-      "blob": "32152c713f59621992dbb5f2056a0b50adf7b99e",
-      "sha256": "406070f21ce1ea62a0cc87e07f78a67040ddf5d172a9df5bd933ffaa16005b6e"
+      "blob": "7b8be4f84ae752b8ced5f79952bf662458475f15",
+      "sha256": "6a87fe31ee0ebc135367bb4b77edfda0cb0cce50b287c5f426ae991205b0a073"
     },
     {
       "path": "tsconfig.json",
@@ -34,13 +34,13 @@
     },
     {
       "path": "src/api.ts",
-      "blob": "d98ad82e5de096ca0b56b920ff4e0d8d9c002306",
-      "sha256": "da0e09d735aeb3487f36285750a956550ea12945fd66d5edb20971be61e367e6"
+      "blob": "4042c6236b69514ba1d06c8cb3671978a345b736",
+      "sha256": "38d8226c04df447eef9c96e9fad59c7975faad790753ac4a8b886466ea60863b"
     },
     {
       "path": "src/config.ts",
-      "blob": "c5b28763d95b71090590e0afb2fa5c86d49b380d",
-      "sha256": "56f46af51e798e8b029d4ef400879e481b30a7027c8636a0da40f0fc0a768f7b"
+      "blob": "daff47fc9c879fd5d404f360aa1259471b38b095",
+      "sha256": "8c86ef9caa33c505a491964598b21846bf5ae92faff0d132704b091fa3826702"
     },
     {
       "path": "src/contracts.ts",
@@ -64,8 +64,8 @@
     },
     {
       "path": "distribution/README.public.md",
-      "blob": "d6cfe93c157109df3bd1f0c9868db8ba3730a450",
-      "sha256": "10d044d68bd4f294b2af2628622a6ec55b14488229377e5e3f54ee80a21ccaf4"
+      "blob": "2cca6b1fe2b0c60dfb5e5d61ae0d57c1dc8b2a7b",
+      "sha256": "8f9f6f4acd62237f39c85d78b4b87d7bc76a705de2499b1338ea16bc35ce2711"
     },
     {
       "path": "distribution/THIRD_PARTY_NOTICES.md",
@@ -74,13 +74,13 @@
     },
     {
       "path": "distribution/release/VERSION",
-      "blob": "1d0ba9ea182b0f7354f3daf12120744ec5e0c2f8",
-      "sha256": "40b8eb4000a913a7791090535f291d3d369874162a89ef3c9e3d4e887a1b9e79"
+      "blob": "8f0916f768f0487bcf8d33827ce2c8dcecb645c1",
+      "sha256": "a0ad50640139a524f86591157145bf1d4674ea9c065bfea21558f0f7b04430c8"
     },
     {
       "path": "distribution/release/RELEASE_NOTES.md",
-      "blob": "3eac2cb70c69677af83e64a645ed5c8de2188e53",
-      "sha256": "a6a6caca7fb8757b8a23acaa36daecfd3f853a3f70ac979fe70c5ceaef50c1fd"
+      "blob": "81ba064720bcb2811357c7d01fc2d26ebfc64e23",
+      "sha256": "256e5b799dd916506bd9d5cddab09d528621469a975ee36aafa77a73dc63b167"
     },
     {
       "path": "distribution/release/LICENSE_REVIEW.md",
@@ -96,13 +96,13 @@
     },
     {
       "path": "dist/api.js",
-      "bytes": 20852,
-      "sha256": "2d90e1598a6a8c2c80d487aed77f33a7e317ba4188154617e4118d1d19e0a317"
+      "bytes": 20947,
+      "sha256": "b006b7a2993f4e1366ce49b4e1619ed19798cbe16cc2839e00e5ebb00e18cb06"
     },
     {
       "path": "dist/config.js",
-      "bytes": 2047,
-      "sha256": "bae0c698266c9a2025ca62b03253af9d33c73492f8edc3dab6810adb2ff11108"
+      "bytes": 2367,
+      "sha256": "78e876029e9702bbce180a23cd2cd5820abf4d421f34c6a79b08b50843165ed4"
     },
     {
       "path": "dist/contracts.js",
@@ -132,17 +132,17 @@
     {
       "path": "package-lock.json",
       "bytes": 2116,
-      "sha256": "723072a1085ed137ac5a94ab4b4c70a51e8377b76b3737a9838f0e337019ec43"
+      "sha256": "f71ce0f2cd8441ecb800422c804d0877e7d354de78e4952311115c6d9dc2c90e"
     },
     {
       "path": "package.json",
       "bytes": 635,
-      "sha256": "903031b6055fc80f7b30f71c4afee099e0b61296938083363a605c39dcccef67"
+      "sha256": "4e58a0ca8fdb0e10121d1e6022434a87dc943124a91a45171926b61f9869fbd8"
     },
     {
       "path": "README.md",
-      "bytes": 7081,
-      "sha256": "10d044d68bd4f294b2af2628622a6ec55b14488229377e5e3f54ee80a21ccaf4"
+      "bytes": 7636,
+      "sha256": "8f9f6f4acd62237f39c85d78b4b87d7bc76a705de2499b1338ea16bc35ce2711"
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",

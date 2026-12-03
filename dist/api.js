@@ -54,6 +54,7 @@ export function parseRetryAfter(raw, now) {
 /** One request, fixed destination. No ambient fetch, retries, cookies, logging or reconciliation. */
 export function createApiClient(config, dependencies) {
     const { origin, token, identityEncoding } = config; // Capture validated private values; caller mutation cannot redirect in-flight calls.
+    const pathPrefix = config.pathPrefix ?? "";
     const request = dependencies.fetch;
     const clock = dependencies.clock ?? clockDefault;
     async function call(operation, raw, signal) {
@@ -169,14 +170,15 @@ export function createApiClient(config, dependencies) {
         if (signal.aborted)
             return makeOutput("cancelled", notSent);
         const tagPath = tagRead ? tagKey.tagId : tagUpdate ? tagUpdateBody.tagId : tagDelete ? tagDeleteBody.tagId : undefined;
-        const url = new URL(tagCreate ? "/v1/integrations/tags"
+        const route = tagCreate ? "/v1/integrations/tags"
             : tagPath !== undefined ? `/v1/integrations/tags/${encodeURIComponent(tagPath)}`
                 : tags ? "/v1/integrations/tags"
                     : list ? "/v1/integrations/tasks/list"
                         : classificationRead || classificationWrite ? "/v1/integrations/tasks/classification"
                             : completion ? "/v1/integrations/tasks/completion"
                                 : archived ? "/v1/integrations/tasks/archived"
-                                    : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks", origin);
+                                    : operation === "REVISION" ? "/v1/integrations/tasks/revision" : "/v1/integrations/tasks";
+        const url = new URL(`${pathPrefix}${route}`, origin);
         if (tags) {
             url.searchParams.set("limit", String(catalog.limit));
             if (catalog.cursor !== undefined)

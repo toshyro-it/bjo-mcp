@@ -20,8 +20,8 @@ export function parseConfig(env) {
         return fail();
     // Inspect syntax BEFORE WHATWG normalization (userinfo, empty delimiters,
     // dot paths, backslashes, whitespace, and alternate IPv4 forms must not hide).
-    const match = /^(https?):\/\/([^/?#\\\s]+)\/?$/.exec(raw);
-    if (!match || match[2].includes("@"))
+    const match = /^(https?):\/\/([^/?#\\\s]+)(\/api)?\/?$/.exec(raw);
+    if (!match || match[2].includes("@") || match[2].includes("%"))
         return fail();
     let url;
     try {
@@ -30,11 +30,18 @@ export function parseConfig(env) {
     catch {
         return fail();
     }
-    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+    if (url.username || url.password || url.search || url.hash)
+        return fail();
+    const pathPrefix = match[3] === "/api" ? "/api" : undefined;
+    if (pathPrefix !== undefined) {
+        if (url.pathname !== "/api" && url.pathname !== "/api/")
+            return fail();
+    }
+    else if (url.pathname !== "/")
         return fail();
     if (url.protocol === "http:" && (flag !== "true"
         || !/^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/.test(match[2])))
         return fail();
-    return Object.freeze({ origin: url.origin, token,
+    return Object.freeze({ origin: url.origin, ...(pathPrefix !== undefined ? { pathPrefix } : {}), token,
         identityEncoding: identity !== "false", diagnostics: diagnostics === "true" });
 }
